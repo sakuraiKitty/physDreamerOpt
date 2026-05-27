@@ -45,7 +45,7 @@ from local_utils import (
     find_far_points,
     apply_grid_bc_w_freeze_pts,
     add_constant_force,
-    downsample_with_kmeans_gpu,
+    downsample_with_kmeans_gpu_with_chunk,
     render_gaussian_seq_w_mask_with_disp,
     render_gaussian_seq_w_mask_cam_seq_with_force_with_disp,
     get_camera_trajectory,
@@ -277,7 +277,7 @@ class Trainer:
             # sim_xyzs = downsample_with_kmeans(sim_xyzs.detach().cpu().numpy(), num_cluster)
             # sim_xyzs = torch.from_numpy(sim_xyzs).float().to(device)
 
-            sim_xyzs = downsample_with_kmeans_gpu(sim_xyzs, num_cluster)
+            sim_xyzs = downsample_with_kmeans_gpu_with_chunk(sim_xyzs, num_cluster)
 
             sim_gaussian_pos = self.render_params.gaussians.get_xyz.detach().clone()[
                 self.sim_mask_in_raw_gaussian, :
@@ -285,9 +285,18 @@ class Trainer:
             sim_gaussian_pos = (sim_gaussian_pos + shift) / scale
 
             # record top k index for each point, to interpolate positions and rotations later
-            cdist = torch.cdist(sim_gaussian_pos, sim_xyzs) * -1.0
-            _, top_k_index = torch.topk(cdist, self.args.top_k, dim=-1)
-            self.top_k_index = top_k_index
+            cdist_chunk_size = 5000
+            top_k_index_list = []
+            for c_start in range(0, sim_gaussian_pos.shape[0], cdist_chunk_size):
+                c_end = min(c_start + cdist_chunk_size, sim_gaussian_pos.shape[0])
+                chunk_cdist = torch.cdist(
+                    sim_gaussian_pos[c_start:c_end], sim_xyzs
+                ) * -1.0
+                _, chunk_topk = torch.topk(chunk_cdist, self.args.top_k, dim=-1)
+                top_k_index_list.append(chunk_topk)
+                del chunk_cdist
+            self.top_k_index = torch.cat(top_k_index_list, dim=0)
+            del sim_gaussian_pos
 
             print("Downsampled to: ", sim_xyzs.shape[0], "by", downsample_scale)
 
@@ -697,7 +706,7 @@ class Trainer:
             )
 
             # record drive points sequence
-            render_pos_list = [(init_xyzs.clone() * self.scale) - self.shift]
+            render_pos_list = [((init_xyzs.clone() * self.scale) - self.shift).cpu()]
             prev_state = self.mpm_state
             for i in tqdm(range(int((30) * num_sec))):
                 # iterate over substeps for each frame
@@ -713,18 +722,18 @@ class Trainer:
                     prev_state = next_state
 
                 pos = wp.to_torch(next_state.particle_x).clone()
-                # undo scaling and shifting
-                pos = (pos * self.scale) - self.shift
+                # undo scaling and shifting, move to CPU immediately
+                pos = ((pos * self.scale) - self.shift).cpu()
                 render_pos_list.append(pos)
 
             # save the sequence of drive points
-            numpy_pos = torch.stack(render_pos_list, dim=0).detach().cpu().numpy()
+            numpy_pos = np.stack([p.numpy() for p in render_pos_list], axis=0)
             np.save(pos_path, numpy_pos)
         else:
             render_pos_list = []
             for i in range(pos_array.shape[0]):
                 pos = pos_array[i, ...]
-                render_pos_list.append(torch.from_numpy(pos).to(device))
+                render_pos_list.append(torch.from_numpy(pos))
 
         num_pos = len(render_pos_list)
         init_pos = render_pos_list[0].clone()
@@ -738,7 +747,7 @@ class Trainer:
             interpolated_cameras = [cam] * num_pos
 
         if not do_render_force:
-            video_array, moving_part_video = (
+            video_numpy, _ = (
                 render_gaussian_seq_w_mask_with_disp_for_figure(
                     interpolated_cameras,
                     self.render_params,
@@ -748,13 +757,7 @@ class Trainer:
                     self.sim_mask_in_raw_gaussian,
                 )
             )
-            video_numpy = video_array.detach().cpu().numpy() * 255
-            video_numpy = np.clip(video_numpy, 0, 255).astype(np.uint8)
-            video_numpy = np.transpose(video_numpy, [0, 2, 3, 1])
-
-            moving_part_video = moving_part_video.detach().cpu().numpy() * 255
-            moving_part_video = np.clip(moving_part_video, 0, 255).astype(np.uint8)
-            moving_part_video = np.transpose(moving_part_video, [0, 2, 3, 1])
+            # already [T, H, W, C] uint8 from render function
         else:
             video_numpy = render_gaussian_seq_w_mask_cam_seq_with_force_with_disp(
                 interpolated_cameras,
@@ -858,7 +861,7 @@ class Trainer:
 
         interpolated_cameras = [cam] * len(pos_list)
 
-        video_array = render_gaussian_seq_w_mask_with_disp(
+        video_numpy = render_gaussian_seq_w_mask_with_disp(
             interpolated_cameras,
             self.render_params,
             init_pos,
@@ -866,9 +869,7 @@ class Trainer:
             pos_diff_list,
             self.sim_mask_in_raw_gaussian,
         )
-        video_numpy = video_array.detach().cpu().numpy() * 255
-        video_numpy = np.clip(video_numpy, 0, 255).astype(np.uint8)
-        video_numpy = np.transpose(video_numpy, [0, 2, 3, 1])
+        # already [T, H, W, C] uint8 from render function
         os.makedirs(result_dir, exist_ok=True)
         save_path = os.path.join(
             result_dir,
@@ -882,8 +883,10 @@ class Trainer:
         save_video_mediapy(video_numpy, save_path, fps=25)
 
         gt_videos = data["video_clip"][0, 0 : self.num_frames, ...]
-        ssim = compute_ssim(video_array, gt_videos)
-        psnr = compute_psnr(video_array, gt_videos)
+        # convert uint8 numpy [T,H,W,C] back to float tensor [T,C,H,W] for metrics
+        video_tensor = torch.from_numpy(video_numpy.astype(np.float32) / 255.0).permute(0, 3, 1, 2).to(gt_videos.device)
+        ssim = compute_ssim(video_tensor, gt_videos)
+        psnr = compute_psnr(video_tensor, gt_videos)
 
         print("psnr for each frame: ", psnr)
         mean_psnr = psnr.mean().item()

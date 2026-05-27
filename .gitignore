@@ -4,3 +4,6 @@ models/
 data/
 output/
 wandb/
+
+.claude/
+.vscode/

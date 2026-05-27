@@ -479,6 +479,7 @@ def render_gaussian_seq_w_mask_with_disp(
 
     """
 
+    device = next(render_params.gaussians.parameters()).device if hasattr(render_params.gaussians, 'parameters') else "cuda"
     ret_img_list = []
     gaussians = render_params.gaussians
     old_xyz = gaussians._xyz.clone()
@@ -486,6 +487,9 @@ def render_gaussian_seq_w_mask_with_disp(
 
     query_pts = old_xyz[update_mask, ...]
     query_rotation = old_rotation[update_mask, ...]
+
+    if not orign_points.is_cuda:
+        orign_points = orign_points.to(device)
 
     background = torch.tensor([1, 1, 1], dtype=torch.float32, device="cuda")
     for i in range(len(disp_list)):
@@ -495,6 +499,8 @@ def render_gaussian_seq_w_mask_with_disp(
         else:
             render_cam = cam
         disp = disp_list[i]
+        if not disp.is_cuda:
+            disp = disp.to(device)
         new_xyz, new_rotation = interpolate_points_w_R(
             query_pts, query_rotation, orign_points, disp, top_k_index
         )
@@ -511,12 +517,16 @@ def render_gaussian_seq_w_mask_with_disp(
             cov3D_precomp=cov3D_precomp,
         )["render"]
 
-        ret_img_list.append(img[None, ...])
+        # offload to CPU immediately to save GPU memory
+        ret_img_list.append(
+            np.clip(img.detach().cpu().numpy() * 255, 0, 255).astype(np.uint8).transpose(1, 2, 0)[None, ...]
+        )
+        del img
 
     gaussians._xyz = old_xyz  # set back
     gaussians._rotation = old_rotation
-    # [T, C, H, W], in [0, 1]
-    rendered_video = torch.cat(ret_img_list, dim=0)
+    # [T, H, W, C] uint8 numpy array
+    rendered_video = np.concatenate(ret_img_list, axis=0)
 
     return rendered_video
 
@@ -533,6 +543,7 @@ def render_gaussian_seq_w_mask_with_disp_for_figure(
 
     """
 
+    device = next(render_params.gaussians.parameters()).device if hasattr(render_params.gaussians, 'parameters') else "cuda"
     ret_img_list = []
     moving_img_list = []
     gaussians = render_params.gaussians
@@ -541,6 +552,10 @@ def render_gaussian_seq_w_mask_with_disp_for_figure(
 
     query_pts = old_xyz[update_mask, ...]
     query_rotation = old_rotation[update_mask, ...]
+
+    # ensure orign_points is on GPU for computation
+    if not orign_points.is_cuda:
+        orign_points = orign_points.to(device)
 
     background = torch.tensor([1, 1, 1], dtype=torch.float32, device="cuda")
     background_black = torch.tensor([0, 0, 0], dtype=torch.float32, device="cuda")
@@ -551,6 +566,8 @@ def render_gaussian_seq_w_mask_with_disp_for_figure(
         else:
             render_cam = cam
         disp = disp_list[i]
+        if not disp.is_cuda:
+            disp = disp.to(device)
         new_xyz, new_rotation = interpolate_points_w_R(
             query_pts, query_rotation, orign_points, disp, top_k_index
         )
@@ -576,14 +593,20 @@ def render_gaussian_seq_w_mask_with_disp_for_figure(
             cov3D_precomp=cov3D_precomp,
         )["render"]
 
-        ret_img_list.append(img[None, ...])
-        moving_img_list.append(moving_img[None, ...])
+        # offload to CPU immediately to save GPU memory
+        ret_img_list.append(
+            np.clip(img.detach().cpu().numpy() * 255, 0, 255).astype(np.uint8).transpose(1, 2, 0)[None, ...]
+        )
+        moving_img_list.append(
+            np.clip(moving_img.detach().cpu().numpy() * 255, 0, 255).astype(np.uint8).transpose(1, 2, 0)[None, ...]
+        )
+        del img, moving_img
 
     gaussians._xyz = old_xyz  # set back
     gaussians._rotation = old_rotation
-    # [T, C, H, W], in [0, 1]
-    rendered_video = torch.cat(ret_img_list, dim=0)
-    moving_part_video = torch.cat(moving_img_list, dim=0)
+    # [T, H, W, C] uint8 numpy arrays
+    rendered_video = np.concatenate(ret_img_list, axis=0)
+    moving_part_video = np.concatenate(moving_img_list, axis=0)
 
     return rendered_video, moving_part_video
 
@@ -846,10 +869,15 @@ def render_gaussian_seq_w_mask_cam_seq_with_force_with_disp(
     query_pts = old_xyz[update_mask, ...]
     query_rotation = old_rotation[update_mask, ...]
 
+    if not orign_points.is_cuda:
+        orign_points = orign_points.to("cuda")
+
     background = torch.tensor([1, 1, 1], dtype=torch.float32, device="cuda")
     for i in range(len(disp_list)):
 
         disp = disp_list[i]
+        if not disp.is_cuda:
+            disp = disp.to("cuda")
         new_xyz, new_rotation = interpolate_points_w_R(
             query_pts, query_rotation, orign_points, disp, top_k_index
         )

@@ -73,4 +73,9 @@ def save_video_mediapy(video_frames, output_video_path: str = None, fps: int = 1
     if isinstance(video_frames[0], PIL.Image.Image):
         video_frames = [np.array(frame) for frame in video_frames]
     os.makedirs(os.path.dirname(output_video_path), exist_ok=True)
-    mediapy.write_video(output_video_path, video_frames, fps=fps, qp=18)
+    try:
+        mediapy.write_video(output_video_path, video_frames, fps=fps, qp=18)
+    except RuntimeError:
+        import imageio_ffmpeg
+        mediapy.set_ffmpeg(imageio_ffmpeg.get_ffmpeg_exe())
+        mediapy.write_video(output_video_path, video_frames, fps=fps, qp=18)
